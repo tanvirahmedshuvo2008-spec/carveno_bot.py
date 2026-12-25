@@ -1,0 +1,97 @@
+name: carveno-bot
+
+on:
+  schedule:
+    - cron: "0 3 * * *"    # 09:00 Asia/Dhaka -> Page
+    - cron: "0 13 * * *"   # 19:00 Asia/Dhaka -> Group
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Which channel to post"
+        required: true
+        default: "page"
+        type: choice
+        options:
+          - page
+          - group
+      force:
+        description: "Post even if this slot already ran today"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: carveno-bot
+  cancel-in-progress: false
+
+jobs:
+  post:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      DRY_RUN: ${{ vars.DRY_RUN || 'true' }}
+      GROUP_PUBLISH_ENABLED: ${{ vars.GROUP_PUBLISH_ENABLED || 'false' }}
+      CARVENO_PAUSED: ${{ vars.CARVENO_PAUSED || '0' }}
+      LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'openai' }}
+      GRAPH_API_VERSION: ${{ vars.GRAPH_API_VERSION || 'v20.0' }}
+      NEWS_FEEDS: ${{ vars.NEWS_FEEDS }}
+      PAGE_TIME: "09:00"
+      GROUP_TIME: "19:00"
+      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      FB_PAGE_ID: ${{ secrets.FB_PAGE_ID }}
+      FB_PAGE_ACCESS_TOKEN: ${{ secrets.FB_PAGE_ACCESS_TOKEN }}
+      FB_GROUP_ID: ${{ secrets.FB_GROUP_ID }}
+      FB_GROUP_ACCESS_TOKEN: ${{ secrets.FB_GROUP_ACCESS_TOKEN }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Resolve channel slot
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ]; then
+            if [ "${{ github.event.schedule }}" = "0 3 * * *" ]; then
+              SLOT=page
+            else
+              SLOT=group
+            fi
+            EXTRA=""
+          else
+            SLOT="${{ inputs.slot }}"
+            if [ "${{ inputs.force }}" = "true" ]; then
+              EXTRA="--force"
+            else
+              EXTRA=""
+            fi
+          fi
+          echo "SLOT=$SLOT" >> "$GITHUB_ENV"
+          echo "EXTRA=$EXTRA" >> "$GITHUB_ENV"
+
+      - name: Run agent
+        run: python carveno_perpetual_agent.py --mode once --slot "$SLOT" $EXTRA
+
+      - name: Save state and outbox
+        if: always()
+        run: |
+          mkdir -p state outbox
+          git config user.name "carveno-bot"
+          git config user.email "carveno-bot@users.noreply.github.com"
+          git add state outbox
+          if git diff --cached --quiet; then
+            echo "Nothing to save."
+          else
+            git commit -m "chore: update carveno state [skip ci]"
+            git pull --rebase origin main
+            git push origin HEAD:main
+          fi
